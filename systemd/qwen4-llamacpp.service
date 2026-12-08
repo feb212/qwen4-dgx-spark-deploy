@@ -1,0 +1,59 @@
+# =============================================================================
+# qwen4-llamacpp.service — 让 DGX Spark 作为常驻 agent 盒子开机自启 llama-server
+#
+# 安装(把 <DIR> 换成本仓库绝对路径,运行用户替换 qwen4):
+#   sudo useradd -r -m -s /bin/bash qwen4   # 若专用用户不存在
+#   sudo cp .env.example /etc/qwen4/qwen4.env && sudo chmod 640 /etc/qwen4/qwen4.env
+#   sudo cp systemd/qwen4-llamacpp.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now qwen4-llamacpp
+#   systemctl status qwen4-llamacpp ; journalctl -u qwen4-llamacpp -f
+#
+# 注意: 统一内存机器上避免与桌面/其他服务抢内存;首次加载 41GB 模型可能需数分钟。
+# =============================================================================
+[Unit]
+Description=Qwen4-35B-A3B llama-server (OpenAI compatible API on DGX Spark)
+Documentation=https://github.com/ggml-org/llama.cpp
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qwen4
+Group=qwen4
+WorkingDirectory=<DIR>
+EnvironmentFile=-/etc/qwen4/qwen4.env
+ExecStart=/bin/bash <DIR>/scripts/03-serve-llamacpp.sh --log /var/log/qwen4/llama-server.log
+
+Restart=always
+RestartSec=15
+# 首启加载大模型很慢,别被 systemd 判失败
+TimeoutStartSec=1800
+TimeoutStopSec=120
+KillSignal=SIGINT
+KillMode=mixed
+# 统一内存:给 llama-server 足够但不无限的内存;128GB 版建议 110G,64GB 版建议 56G
+# MemoryHigh 先限速回收,MemoryMax 兜底(触发即 OOM-kill 本服务而非整机冻结)
+MemoryHigh=104G
+MemoryMax=115G
+LimitCORE=0
+# mmap 大模型 + 锁定页
+LimitMEMLOCK=infinity
+Nice=-5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=2
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=qwen4-llamacpp
+LogsDirectory=qwen4
+LogsDirectoryMode=0750
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+# 模型目录需要可读写(hf 缓存/日志),按需放开:
+# ReadWritePaths=/home/qwen4/models /var/log/qwen4
+
+[Install]
+WantedBy=multi-user.target

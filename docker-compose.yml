@@ -1,0 +1,123 @@
+# =============================================================================
+# docker-compose: llama.cpp server(:8080) + 可选 vLLM profile + 可选 Open WebUI
+# 用法(在 Spark 上, 先 cp .env.example .env):
+#   docker compose up -d llama-server
+#   docker compose --profile vllm  up -d vllm
+#   docker compose --profile webui up -d
+# 注意: 本机是 Windows 开发仓库,容器只应在 DGX Spark(linux/arm64)上跑。
+# =============================================================================
+name: qwen4-dgx-spark
+
+x-gpu: &gpu
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+
+services:
+  llama-server:
+    <<: *gpu
+    build:
+      context: .
+      args:
+        LLAMA_CPP_REF: ${DOCKER_LLAMA_REF:-master}
+        CMAKE_CUDA_ARCHITECTURES: ${DOCKER_CUDA_ARCH:-121}
+    image: qwen4-llamacpp:spark
+    platform: linux/arm64
+    container_name: qwen4-llama
+    restart: unless-stopped
+    ports:
+      - "${QWEN_PORT:-8080}:8080"
+    environment:
+      QWEN_QUANT: ${QWEN_QUANT:-UD-Q8_K_XL}
+      QWEN_CTX: ${QWEN_CTX:-262144}
+      QWEN_THINKING: ${QWEN_THINKING:-thinking}
+      QWEN_ENGRAM_MODE: ${QWEN_ENGRAM_MODE:-ssd}
+      QWEN_MTP: ${QWEN_MTP:-2}
+      QWEN_MOE_CACHE_MIB: ${QWEN_MOE_CACHE_MIB:-0}
+      QWEN_VISION: ${QWEN_VISION:-0}
+      QWEN_EXTRA_ARGS: ${QWEN_EXTRA_ARGS:-}
+      QWEN_HOST: 0.0.0.0
+      QWEN_PORT: "8080"
+    volumes:
+      - ${QWEN_MODELS_DIR:-${HOME}/models/qwen4}:/models:ro
+      - qwen4-hf-cache:/models/.cache/hf
+      - qwen4-logs:/var/log/qwen4
+    shm_size: "8gb"
+    # 模型加载走统一内存: 给足启动宽限期(healthcheck start_period 在 Dockerfile)
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 20
+      start_period: 900s
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "5" }
+
+  vllm:
+    <<: *gpu
+    profiles: ["vllm"]
+    image: ${VLLM_IMAGE:-nvcr.io/nvidia/vllm:26.05-py3}
+    platform: linux/arm64
+    container_name: qwen4-vllm
+    restart: unless-stopped
+    ipc: host                     # 统一内存 + 张量并行共享内存必需
+    ports:
+      - "${VLLM_PORT:-8000}:8000"
+    environment:
+      HF_HOME: /models/.cache/hf
+      # NVIDIA DGX Spark playbook: Xet 后端在 Spark 上明显偏慢,官方建议禁用
+      HF_HUB_DISABLE_XET: "1"
+      # NVIDIA vLLM 26.05 Release Notes: 统一内存平台官方建议调低(如 0.7)
+      VLLM_GPU_MEM_UTIL: ${VLLM_GPU_MEM_UTIL:-0.70}
+    volumes:
+      - ${QWEN_MODELS_DIR:-${HOME}/models/qwen4}:/models
+    command:
+      - vllm
+      - serve
+      - /models/fp8
+      - --served-model-name
+      - qwen4-35b-a3b
+      - --trust-remote-code
+      - --max-model-len
+      - ${VLLM_MAX_MODEL_LEN:-262144}
+      - --gpu-memory-utilization
+      - ${VLLM_GPU_MEM_UTIL:-0.70}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/v1/models >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 40
+      start_period: 1200s
+
+  open-webui:
+    profiles: ["webui"]
+    image: ghcr.io/open-webui/open-webui:main
+    platform: linux/arm64
+    container_name: qwen4-webui
+    restart: unless-stopped
+    ports:
+      - "${OPEN_WEBUI_PORT:-3000}:8080"
+    environment:
+      OPENAI_API_BASE_URL: http://llama-server:8080/v1
+      OPENAI_API_KEY: "unused"
+      ENABLE_OLLAMA_SIGNATURE: "false"
+      WEBUI_AUTH: "true"
+    volumes:
+      - open-webui-data:/app/backend/data
+    depends_on:
+      llama-server:
+        condition: service_healthy
+
+volumes:
+  qwen4-hf-cache:
+  qwen4-logs:
+  open-webui-data:
