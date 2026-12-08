@@ -1,0 +1,9 @@
+# 目标平台是 linux/arm64 — 所有在 Spark 上执行/解析的文件必须保持 LF
+*.sh text eol=lf
+*.service text eol=lf
+Makefile text eol=lf
+Dockerfile text eol=lf
+docker-compose.yml text eol=lf
+*.yml text eol=lf
+.env.example text eol=lf
+*.md text
