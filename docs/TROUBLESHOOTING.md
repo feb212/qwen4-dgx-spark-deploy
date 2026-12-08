@@ -22,7 +22,8 @@
 ### 1.3 CUDA graph 捕获失败 / 随机卡死（多机时高发）
 - **症状**：启动阶段 graph capture 报错，或 decode 时 Triton `load_binary` "operation not permitted" 进而整机驱动锁死需硬重启（sglang#40948，已关闭）。
 - **原因**：CUDA graph 在 Spark 上较脆弱；跨机 TP 时问题集中（上游 vLLM 对多 Spark 场景给出的规避就是 enforce-eager，vllm#46253）。
-- **处置**：**单机不要**盲目加 `--enforce-eager`（官方单机 recipe 使用 CUDA graphs；有社区实测加它单流吞吐约 -26%）；**跨机 TP=2** 时加 `--enforce-eager`。
+- **处置**：**单机不要**盲目加 `--enforce-eager`（官方单机 recipe 使用 CUDA graphs，playbook 编译配置为 `max_cudagraph_capture_size: 64`；有社区实测加它单流吞吐约 -26%）；**跨机 TP=2** 时加 `--enforce-eager`。
+- 社区另流传「驱动 590.x 在 GB10 统一内存上有 CUDAGraph capture 死锁、跑 CUDA graph 必须 580.x」——**未找到一手来源**（且论坛有反例：vllm:26.04 镜像要求驱动 ≥595.58 compat），见 UNVERIFIED B22；不要据此主动降级驱动。
 ### 1.4 `no kernel image is available for execution on the device`
 - **症状**：自己编译的 llama.cpp / 扩展在 Spark 上一跑就报此错。
 - **原因**：编译时没带 GB10 的 CUDA 架构标志。GB10 在 CUDA 里是 **sm_121 / 计算能力 12.1**（来源：developer.nvidia.com/cuda/gpus；NVIDIA dgx-spark-playbooks 构建用 `-DCMAKE_CUDA_ARCHITECTURES=121a-real`）。**sm_121 自 CUDA 12.9 才引入**，更旧的 Toolkit 连 `121` 都不认识。
@@ -35,7 +36,7 @@
 
 ### 1.8 `pip install vllm/torch` 后警告 "capability (8.0)-(12.0)" / 巨慢 / kernel 报错
 - **原因**：**PyTorch 官方 pip 轮子不含 sm_121**（aarch64 稳定轮子 kernel 表只到 12.0，来源：download.pytorch.org/whl 官方兼容表），pip 装出来的内核在 GB10 上要么 PTX JIT 要么不可用。
-- **处置**：vLLM/SGLang 走 **NGC 容器**（`nvcr.io/nvidia/vllm:26.05-py3`，NVIDIA 官方 playbook 同款路线）；坚持 pip/源码则在 Spark 本机源码编译并设 `TORCH_CUDA_ARCH_LIST=12.1a`。
+- **处置**：vLLM/SGLang 走 **NGC 容器**（`nvcr.io/nvidia/vllm:26.10.pre1-py3`，NVIDIA 官方 playbook 现 pin；64GB 线官方引用上游 `vllm/vllm-openai:v0.28.0`）；坚持 pip/源码则在 Spark 本机源码编译并设 `TORCH_CUDA_ARCH_LIST=12.1a`。
 
 ### 1.9 Triton 报 "unrecognized SM_121a architecture / Missing LLVM patches"
 - **处置**：官方 vLLM playbook 的排障条目——用其提供补丁的 Triton 构建或直接用 NGC 镜像（内含已修版本）。
@@ -44,18 +45,59 @@
 - **症状**：某些模型/后端在 GB10 上初始化失败，日志提到 DeepGEMM、DSA、MLA、SM100 门控。
 - **原因**：不少新 kernel（DeepGEMM、trtllm-gen 系）只对 SM100（数据中心 Blackwell）编译，SM121 被排除（sglang#42364、#40286、vllm#43507 等）。
 - **处置**：SGLang 用 `--attention-backend flashinfer`；vLLM 让自动选择生效（社区在 SM121 上验证过 `TRITON_ATTN`），不要手工强制 SM100-only 的 backend。
+- **head_dim=256 特别注意**：sm_12x 上 **cuDNN SDPA 只支持 head_dim≤128**（pytorch#181379，open：白名单含 sm_121 但 head_dim 上限 128，仅 sm_90 放行 256），而 **Qwen4 全注意力层 head_dim=256**（官方 config.json 核实）——强制 cuDNN 后端会静默回退 MATH 变慢。NVIDIA 官方 playbook 启用 `--enable-flashinfer-autotune`，建议显式走 FlashInfer 系后端。
 
 ### 1.6 KV cache 用 FP4 反而变慢 / 结果错乱
 - **症状**：`--kv-cache-dtype` 设成 fp4 后吞吐下降（SGLang #36797 实测比 fp8_e4m3 差约 29%）或输出异常。
 - **原因**：SM121 上 FP4 KV 路径不成熟；上游 vLLM 的 NVFP4-KV 数学在 GB10 上有正确性问题（#44389 相关）。
 - **处置**：KV cache 用 **fp8_e4m3**（SGLang：`--kv-cache-dtype fp8_e4m3`；llama.cpp：`-ctk f8_e4m3 -ctv f8_e4m3` 或 `q8_0`）。
 
+## 1A. 症状：不报错但输出乱码 / 退化（sm_121 静默故障族）
+
+> **共性特征**：服务正常启动、HTTP 200、无异常栈，但输出全 `?`、字符漂移/乱码、复读，
+> 或 decode 退化到 1~15 tok/s。**每次在 GB10 上部署新版本，务必跑一次已知 prompt 的
+> 冒烟对比（`scripts/06-healthcheck.sh` / `05-bench.sh`），不要只看服务活着。**
+> 以下 issue 编号/标题/状态均已于 2026-12-08 通过 GitHub API 逐一核实。
+
+| 项目 | Issue | 状态 | 症状/要点 | 处置 |
+|---|---|---|---|---|
+| llama.cpp | ggml-org/llama.cpp#23010 | closed | 为 sm_120 构建的 GB10 二进制输出全 `?`（MoE Q4_K_M） | 用 `121a-real` 重新构建，不复用 sm_120 产物 |
+| llama.cpp | #28132 | closed | sm_121 GB10 **确定性字符损坏**，与量化档/构建方式无关 | 升级到含修复的 master |
+| llama.cpp | #18331 | closed | nvcc `-O3` 对 sm_121 MUL_MAT **误编译** → 崩溃/错误结果 | 升级 master；必要时降优化级验证归因 |
+| llama.cpp | #28377 | closed | `cublasGemmEx` 数据相关 internal failure | 加 `-ub 256` 可绕开（issue 记录的 workaround） |
+| llama.cpp | #28112 | closed | flash-attention MMA `cudaFuncSetAttribute` 偶发失败（GB10 Windows arm64） | 升级；Linux 上如遇同类可 `-fa off` 对照 |
+| vLLM | vllm-project/vllm#43906 | open | MXFP8 MoE 在 SM_121 **永远回退 MARLIN**（门控只认 family(100)）→ 比预期慢 | 避免 MXFP8 权重；用 FP8/BF16 |
+| vLLM | #54125 | open | DeepGEMM 支持检查放行整个 120 家族 → sm_121 上 fault | 确保禁用 DeepGEMM 路径的修复版；报错时关该后端 |
+| vLLM | #43507 | open | CUTLASS MoE FP8 在 SM_120/121 不可用 | 换 Fused-MoE 后端（Triton/Marlin） |
+| vLLM | #61007 | open | `FlashInferFP8ScaledMMLinearKernel` 走 cuDNN FP8 GEMM **挂死** | 改用 `CutlassFP8ScaledMMLinearKernel` 可避开 |
+| TensorRT-LLM | NVIDIA/TensorRT-LLM#17126 | open | Python 路径把 SM121 排除在 SM120 FP8 block-scale 分支外，而 C++ `getSMVersion()` 又把 121 **别名成 120** → 行为分裂 | 遇 FP8 block-scale 异常优先怀疑此条；跟进修复 |
+
+**通用排查顺序**：① 升级框架到最新 master/最新 NGC tag 复测 → ② 换量化档对照（排除数据相关 bug）
+→ ③ 换后端/内核（FA on/off、FlashInfer vs Cutlass）→ ④ 检查构建架构标志（121a vs 120）
+→ ⑤ 检查 cuBLAS 版本（见 1.11）。
+
+### 1.11 cuBLAS 官方已知缺陷（CUDA Release Notes Known Issues，按版本 pin）
+以下均为一手来源（CUDA Toolkit Release Notes Known Issues 原文，核实于 2026-12-08，
+当前页面为 CUDA 13.5 Update 1），**全部命中 CC 12.0/12.1（含 GB10）**：
+
+| cuBLAS 版本 / 引入于 | 缺陷 | 内部编号 |
+|---|---|---|
+| 13.1.0 / CUDA 13.0 Update 2 | strided-batched GEMM broadcast **越界读**（CC 12.0/12.1） | [6040940] [5996751] |
+| 13.6.0 / CUDA 13.3 Update 1 | GEMV 转置 + beta≠0 且非累加维 >3,145,680 时**结果错误**（CC 12.0/12.1） | [CUB-10445] |
+| 13.5.1 / CUDA 13.3 | GEMV 返回 `NOT_SUPPORTED`（CC 12.0/12.1） | — |
+| 13.0 Update 2 | PDL GEMM 在 `cudaGridDependencySynchronize()` 之前使用 alpha/beta 结果错误（10.x/12.x） | [CUB-10409] |
+
+- **处置**：遇到「数值偶发错误/矩阵乘可疑」时，把 `nvcc --version` 与
+  `dpkg -l | grep cublas` 记入复现报告；换用一个已验证的 Toolkit 版本并固定它
+  （本套件 Dockerfile 的 `13.0.2` 早于上表 13.1.0 的越界读问题引入版本）。
+  不要盲目追最新 Toolkit。
+
 ## 2. arm64 镜像与容器
 
 ### 2.1 `docker pull` vLLM 镜像在 Spark 上找不到匹配平台
 - **症状**：`no matching manifest for linux/arm64/v8`。
-- **原因**：并非所有上游镜像都发 arm64；`vllm/vllm-openai` 的 arm64 tag 可用性**未核实**（见 UNVERIFIED B4）。
-- **处置**：优先 NVIDIA NGC —— 本套件默认即用官方 playbook 同款 `nvcr.io/nvidia/vllm:26.05-py3`（拉取可能需 NGC API key）；或本仓库 Dockerfile 自建（基础镜像 `nvidia/cuda:13.0.2-devel-ubuntu24.04` 的 arm64 变体已于 2026-12-08 在 Docker Hub API 核实存在）。
+- **原因**：并非所有上游镜像/所有 tag 都发 arm64。上游 `vllm/vllm-openai` **有** arm64（NVIDIA 官方 64GB playbook 即引用 `vllm/vllm-openai:v0.28.0`，2026-12-08 核实），但 `:latest` 等其它 tag 未逐一核实。
+- **处置**：128GB 用官方 playbook 现 pin 的 NGC `nvcr.io/nvidia/vllm:26.10.pre1-py3`（拉取可能需 NGC API key；早期 tag 回退 `26.05-py3`）；64GB 用官方 playbook 引用的上游 `vllm/vllm-openai:v0.28.0`；b12x/FP4 线用 `eugr/spark-vllm-b12x:nightly-20261015`、Nemotron 线 `eugr/spark-vllm:nightly-20261016`；或本仓库 Dockerfile 自建（基础镜像 `nvidia/cuda:13.0.2-devel-ubuntu24.04` 的 arm64 变体已于 2026-12-08 在 Docker Hub API 核实存在）。
 
 ### 2.2 容器内 nvidia-smi 正常但 torch 看不到 GB10
 - **处置**：确认 `--gpus all` + `--platform linux/arm64` + 宿主驱动为 DGX OS 自带版本（7.6.0 = 580.178.04）；CUDA 镜像工具链必须 **≥ 12.9**（sm_121 自 12.9 支持，CUDA 12.9.0 Release Notes；本套件用已核实 arm64 的 13.0.2）。
@@ -88,9 +130,9 @@
 ### 4.2 思考模式不生效 / 多轮丢推理
 - **处置**：thinking 模式必须用官方采样参数（脚本已内置 temperature=1.0/top_p=0.95/top_k=20）；多轮保留推理需 `preserve_thinking`（默认开启，可经 `--chat-template-kwargs '{"preserve_thinking": true}'` 显式传入，NVIDIA playbook 同款写法）；`enable_thinking=false` 等价 `reasoning_effort=off`。
 
-### 4.3 换 tokenizer 后结果异常
-- **原因**：官方推荐 reference tokenizer（依赖 `tiktoken`，`trust_remote_code=True`）；`tokenizer-compat/` 里的 jinja chat template 仅向后兼容，**token id 可能不同**。
-- **处置**：vLLM/SGLang 路线务必 `--trust-remote-code`；不要混用 tokenizer-compat 模板与 reference 权重。
+### 4.3 换 tokenizer 后结果异常 / token 计数对不上
+- **原因**：官方推荐 reference tokenizer（依赖 `tiktoken`，`trust_remote_code=True`）；`tokenizer-compat/` 里的 jinja chat template 仅向后兼容，**token id 可能不同**（官方实现区分 control/regular token id，jinja 模板不保证一致）。社区 GGUF 若经 jinja 模板转换，token 计数与模板行为都可能与官方偏差。
+- **处置**：vLLM/SGLang 路线务必 `--trust-remote-code`；不要混用 tokenizer-compat 模板与 reference 权重；下载社区 GGUF 时优先选注明使用 reference tokenizer 的转换版本。
 
 ## 5. 下载与网络（中国网络环境）
 
@@ -121,5 +163,5 @@
 
 - **性能突然掉一半 / 像被限速**：论坛报告过 USB-C 供电 bug 导致降频——把供电线**两端都拔掉**重插（forums.developer.nvidia.com #365083）。
 - **别拿 SM120 资料套 GB10**：SM120 是消费级 Blackwell（RTX 50 系），SM121 也不是数据中心 SM100；网上流传的「Blackwell 228KB 共享内存」是 SM100 的数字，**sm_120/121 实际是 99KB**，kernel 行为预期要按 99KB 算。
-- **NGC 26.05 镜像缺 ray**（集群 playbook 场景）：NVIDIA 官方 playbook 用 sed 补丁绕过，自行部署多机时注意。
+- **NGC 镜像缺 ray**（多机场景）：NVIDIA 官方 NCCL playbook 用 sed 补丁绕过镜像内 ray 缺失问题（已在 playbook 源码核实），自行部署多机时注意。
 - **engram 目录名**：unsloth 仓库 `engram/`、`MTP/` 下确切文件名未逐一核实（UNVERIFIED B7），脚本用 `find` 自动探测，失败时先 `hf download --dry-run` 看文件树。
