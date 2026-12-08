@@ -23,10 +23,14 @@ fi
 MODELS_DIR="${QWEN_MODELS_DIR:-${HOME}/models/qwen4}"
 FP8_DIR="${MODELS_DIR}/fp8"
 FP8_REPO="${QWEN_FP8_REPO:-Qwen/Qwen4-35B-A3B-FP8}"
-# 默认 NVIDIA 官方 dgx-spark-playbooks 使用的 NGC 镜像; 上游镜像 arm64 未核实(UNVERIFIED B4)
-VLLM_IMAGE="${VLLM_IMAGE:-nvcr.io/nvidia/vllm:26.05-py3}"
+# 默认 = NVIDIA 官方 dgx-spark-playbooks 128GB 线现 pin 的 NGC 镜像(2026-12-08 核实)。
+# 分档官方镜像: 64GB 线官方 playbook 直接用上游 vllm/vllm-openai:v0.28.0(即上游有发 arm64,
+# B4 已解决); 128GB b12x 线 eugr/spark-vllm-b12x:nightly-20261015; 64GB Nemotron 线
+# eugr/spark-vllm:nightly-20261016; 早期 tag 回退 nvcr.io/nvidia/vllm:26.05-py3。
+VLLM_IMAGE="${VLLM_IMAGE:-nvcr.io/nvidia/vllm:26.10.pre1-py3}"
 PORT="${VLLM_PORT:-8000}"
-# 0.70 = NVIDIA vLLM 26.05 Release Notes 对统一内存平台(DGX Spark/Jetson)的官方建议
+# 0.70 = NVIDIA vLLM Release Notes 对统一内存平台(DGX Spark/Jetson)的官方建议;
+# 官方 playbook 同步脚本实测: NGC 27B 线 0.60, 64GB/b12x 线 0.8(合理区间 0.6~0.8)
 GPU_MEM_UTIL="${VLLM_GPU_MEM_UTIL:-0.70}"
 MAX_LEN="${VLLM_MAX_MODEL_LEN:-262144}"
 EXTRA="${VLLM_EXTRA_ARGS:-}"
@@ -56,10 +60,17 @@ vLLM 路线部署 Qwen4-35B-A3B-FP8(DGX Spark / GB10, linux/arm64)。
   * tokenizer: Qwen4 官方推荐 reference 实现(依赖 tiktoken + trust_remote_code),
     与 tokenizer-compat/ 的 jinja 模板 token id 可能不同 —— 本脚本已默认加
     --trust-remote-code;
-  * GB10 上 attention backend 细节仍有多说并存(见 docs/UNVERIFIED.md B5/B6);
-    --enforce-eager 单机不需要, 跨机 TP=2 才需要(上游 vllm#46253);
-  * arm64 镜像 tag 是否含 sm_121 内核未核实,失败时试 vllm/vllm-openai:nightly
-    或按 README 从源码构建。
+  * attention 后端: sm_12x 上 cuDNN SDPA 有 head_dim<=128 限制(pytorch#181379, open),
+    而 Qwen4 全注意力层 head_dim=256(官方 config.json 核实) —— 别强制 cuDNN 后端;
+    NVIDIA 官方 playbook 启用 --enable-flashinfer-autotune, 建议显式走 FlashInfer 系;
+    另注意 vllm#61007: FlashInfer FP8 GEMM 走 cuDNN 路径会挂, Cutlass 内核可避开;
+  * --enforce-eager 单机不需要(官方单机脚本直接跑 CUDA graphs, compilation-config
+    max_cudagraph_capture_size=64), 跨机 TP=2 才需要(上游 vllm#46253);
+  * 官方 playbook 单机同步脚本参数组(可对照): --async-scheduling --max-num-seqs 8
+    --enable-flashinfer-autotune --kv-cache-dtype fp8; docker 侧 --network host
+    --shm-size=16g --ulimit memlock=-1;
+  * 上游 vllm/vllm-openai:v0.28.0 为官方 64GB recipe 引用镜像(arm64 可用已由官方 playbook
+    证实); 拉取失败时先核对 tag, 再考虑 NGC/社区镜像。
 EOF
 }
 

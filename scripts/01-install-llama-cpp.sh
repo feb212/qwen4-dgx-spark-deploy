@@ -21,6 +21,10 @@ LLAMA_DIR="${QWEN_LLAMA_DIR:-${HOME}/llama.cpp}"
 LLAMA_REF="${QWEN_LLAMA_REF:-master}"
 # 官方 dgx-spark-playbooks 用 121a-real; llama.cpp CMake 会把 12x 自动重写为 12xa,
 # 所以 121 与 121a-real 最终 SASS 相同, 仅编译速度不同。构建报错时官方排障建议退回 121。
+# 三种形态(nvcc 文档原文规则): sm_121(基线, 拿不到 arch-specific 指令) / sm_121a(仅该 CC,
+# 可用 arch-specific 指令, FP4 类 kernel 推断需要它) / sm_121f(家族内前向兼容:
+# "PTX for .target sm_XYf can be compiled to sm_XZ, sm_XZf, sm_XZa where Z >= Y" 且同家族;
+# "sm_XYa can only be compiled to sm_XYa")。详见 docs/UNVERIFIED.md A 节。
 CUDA_ARCH="${QWEN_CUDA_ARCH:-121a-real}"
 JOBS="${QWEN_BUILD_JOBS:-$(nproc)}"
 LLAMA_REPO_URL="${QWEN_LLAMA_REPO_URL:-https://github.com/ggml-org/llama.cpp}"

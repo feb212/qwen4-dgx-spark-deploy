@@ -31,7 +31,7 @@ bash scripts/03-serve-llamacpp.sh          # OpenAI 兼容 API: http://<spark-ip
 | 算力 | 1 PFLOP FP4 |
 | 内存 | 128GB coherent unified memory（LPDDR5x 256-bit @4266，**带宽 ~273 GB/s**，CPU/GPU 共享；另有 64GB OEM 版，官方自 2026-10 起支持）。来源：NVIDIA DGX Spark 规格页 / Release Notes |
 | 架构 | **linux/arm64 (aarch64)** —— x86 二进制/镜像一律不可用 |
-| CUDA | GB10 = **计算能力 12.1 / sm_121**（来源：developer.nvidia.com/cuda/gpus）。**sm_121 自 CUDA 12.9 起才支持**（CUDA 12.9.0 Release Notes），CUDA 12.8 及更早无法编译 GB10 内核 |
+| CUDA | GB10 = **计算能力 12.1 / sm_121**。注意：这是**多来源交叉印证**的结论（CUDA GPUs 表 + Ollama GPU 支持表 + NVIDIA 官方 playbook 构建用 `-DCMAKE_CUDA_ARCHITECTURES=121a-real`），CUDA Release Notes 全文并不出现 "GB10" 字样。**sm_121 自 CUDA 12.9 起才支持**（CUDA 12.9.0 Release Notes），CUDA 12.8 及更早无法编译 GB10 内核。`sm_121` / `sm_121a` / `sm_121f` 三种形态务必区分，见 docs/UNVERIFIED.md A 节 |
 | 系统 | **DGX OS 7.6.0**：Ubuntu 24.04 基座，ARM64 内核 7.0.0-1019，驱动 580.178.04，CUDA Toolkit 13.0.3，TensorRT 10.14.1（来源：docs.nvidia.com/dgx 系统文档 + NVIDIA 论坛确认）。真机核对：`cat /etc/dgx-release` |
 | 网络 | **ConnectX-7，2× QSFP 端口 @200Gb/s（Ethernet/RoCE）**，官方支持最多 4 台组集群（集群成熟度见 §10） |
 | 存储 | 本地 NVMe（engram 卸载依赖它） |
@@ -69,10 +69,13 @@ GGUF 权重占用（**不含** 20B engram；来源：unsloth 官方文档，2026
 | 方案 | 优势 | 劣势 | 适用场景 |
 |---|---|---|---|
 | **llama.cpp**（本套件默认） | GGUF 量化档最全（1~8bit 自由选）；engram SSD 卸载 + MTP 投机解码官方支持；单用户延迟最优；资源占用可控 | 吞吐型/并发场景弱；需源码构建（arm64+CUDA） | **个人 agent 盒子、单用户交互、64GB 版** |
-| **vLLM** | 官方支持 `qwen4_moe`；OpenAI 接口成熟；FP8 权重官方路线；**唯一有 DGX Spark 官方 tok/s 的方案（43.08 tok/s，见 §8）**；NVIDIA 官方 playbook 用 NGC 镜像 `nvcr.io/nvidia/vllm:26.05-py3`（**推荐**——PyTorch 官方 pip 轮子不含 sm_121，NGC 是 NVIDIA 确认路线） | 内存 profiling 在 UMA 上要手动压 `--gpu-memory-utilization`（vLLM 26.05 官方已知问题，建议 0.7）；NGC 拉取可能需 API key | **多用户服务、API 网关、128GB 版** |
+| **vLLM** | 官方支持 `qwen4_moe`；OpenAI 接口成熟；FP8 权重官方路线；**唯一有 DGX Spark 官方 tok/s 的方案（43.08 tok/s，见 §8）**；NVIDIA 官方 dgx-spark-playbooks 现 pin NGC 镜像 `nvcr.io/nvidia/vllm:26.10.pre1-py3`（**128GB 线推荐**——PyTorch 官方 pip 轮子不含 sm_121，NGC 是 NVIDIA 确认路线；26.05 为 playbook 早期 tag）。**分档官方镜像**：64GB 线官方 playbook 直接用上游 `vllm/vllm-openai:v0.28.0`；128GB Flash-Next/b12x 线 `eugr/spark-vllm-b12x:nightly-20261015`；64GB Nemotron 线 `eugr/spark-vllm:nightly-20261016` | 内存 profiling 在 UMA 上要手动压 `--gpu-memory-utilization`（官方脚本实测 0.6~0.8，NGC notes 建议 0.7）；NGC 拉取可能需 API key | **多用户服务、API 网关、128GB 版** |
 | **SGLang** | 官方 cookbook 有 Qwen4 专页；Radix 前缀缓存（但混合 mamba 模型前缀缓存不生效，NVIDIA playbook 提示）；2×Spark TP2 有社区实测（58.5 tok/s，sglang#36796） | GB10 上 SM100-only kernel 不可用要选对 backend；FP4 KV 反而劣化 | 需要前缀复用/agent 工作流的高阶用户 |
 | **Ollama** | 一条命令最省心；CUDA 加速属实（CC 12.1 在官方支持表） | 不支持 NVFP4；社区报告版本升级易不稳甚至整机冻结；常驻服务不可控 | 快速尝鲜、演示 |
-| **Unsloth NVFP4 / TensorRT-LLM** | FP4 吃满 GB10 的 1 PFLOP FP4；TRT-LLM 有官方 Spark NVFP4 支持矩阵 | Qwen4 的 NVFP4 GGUF 成熟度存疑（llama.cpp NVFP4 刚合并、有 open bug）；TRT-LLM 编译链重 | 追求极限吞吐且能折腾 |
+| **Unsloth NVFP4 / TensorRT-LLM** | FP4 吃满 GB10 的 1 PFLOP FP4；TRT-LLM 有官方 Spark playbook（镜像 `nvcr.io/nvidia/tensorrt-llm/release:1.3.0rc13` 单机 / `1.3.0rc5` 多机）与 NVFP4 量化路线 | Qwen4 的 NVFP4 GGUF 成熟度存疑（llama.cpp NVFP4 刚合并、有 open bug）；**TRT-LLM 官方验证矩阵止于 Qwen3/Qwen3.6 系列（不含 Qwen4）**，Qwen4 需自担风险且无公开 tok/s；编译链重 | 追求极限吞吐且能折腾 |
+
+> **MLX 未列入**：`pip install mlx[cuda]` 已提供 Linux CUDA 后端（不再是 Apple 独占），排除它的正确理由是
+> **GB10 上零公开数据、未针对 sm_121 调优、GGUF 仅支持 import 不能导出**（ml-explore/mlx README，2026-12-08 核实）。
 
 ## 4. 量化选型建议
 
@@ -96,9 +99,18 @@ Qwen4 在 layer 2 挂了 10M 级 bigram/trigram 的 n-gram embedding 表（engra
 官方称省 30%+ 内存。代价：冷启动/首次命中变慢（NVMe 页错误）。128GB 机器建议常驻换延迟，
 64GB 机器建议落 SSD 换容量。脚本用 `QWEN_ENGRAM_MODE=resident|ssd` 一键切换。
 
+**vLLM 侧对应做法（待验证）**：NVIDIA 官方 playbook 的 b12x/Flash-Next 线把同类大嵌入表
+（PLE 表）放磁盘：`-e VLLM_PLE_TABLE_MEMORY=disk -e B12X_DISK_BACKEND=io_uring
+-e CUTE_DSL_ARCH=sm_121a`（来源：dgx-spark-playbooks `playbook-vllm` 同步脚本，
+已核实存在）。该机制面向 Qwen3.8-Flash-Next 的 PLE 层，**能否用于 Qwen4 的 engram 未验证**，
+见 docs/UNVERIFIED.md B31。
+
 ### 5.2 MTP（2B 多 token 预测投机解码）
-模型自带 2B MTP 头，llama.cpp 用 `--spec-type draft-mtp --spec-draft-n-max N` 开启，
-官方推荐 **N=2**。**注意**：公开实测来自 **RTX Spark 128GB**（≠ DGX Spark，只能看趋势）：
+模型自带 2B MTP 头，llama.cpp 用 `--spec-type draft-mtp --spec-draft-n-max N` 开启。
+unsloth 推荐 **N=2**（本套件默认）；NVIDIA 官方 llama.cpp playbook 示例用 N=3
+（llama.cpp 该参数默认值即 3）。多轮保留推理可加
+`--chat-template-kwargs '{"preserve_thinking": true}'`（官方 playbook 同款）。
+**注意**：公开实测来自 **RTX Spark 128GB**（≠ DGX Spark，只能看趋势）：
 
 | 配置（RTX Spark，UD-Q4_K_XL，thinking off） | tok/s |
 |---|---|
@@ -123,6 +135,9 @@ MTP 与 KV 同在统一内存中占内存（llama.cpp#28115），OOM 时先降 n
 - 输出上限建议：reasoning 262,144 / 最终答案 131,072。
 - **tokenizer 坑**：官方推荐 reference 实现（依赖 `tiktoken`，需 `trust_remote_code=True`）；
   仓库 `tokenizer-compat/` 的 jinja 模板仅向后兼容，**token id 可能不同**，别混用。
+  官方实现区分 control/regular token id，而 jinja 模板不保证一致——**社区 GGUF 若经
+  jinja 模板转换，token 计数与模板行为都可能与官方偏差**（影响 token 计费/截断/特殊 token
+  行为），选型时优先选注明使用 reference tokenizer 的转换版本。
 
 ## 7. 各脚本与用法
 
@@ -141,7 +156,7 @@ MTP 与 KV 同在统一内存中占内存（llama.cpp#28115），OOM 时先降 n
 ### 容器（docker compose）
 ```bash
 docker compose up -d llama-server          # 自建 arm64 CUDA 镜像(基础镜像 arm64 已核实)
-docker compose --profile vllm  up -d       # vLLM(默认 NGC nvcr.io/nvidia/vllm:26.05-py3, 官方 playbook 同款)
+docker compose --profile vllm  up -d       # vLLM(默认 NGC nvcr.io/nvidia/vllm:26.10.pre1-py3, 官方 playbook 现 pin)
 docker compose --profile webui up -d       # + Open WebUI :3000
 ```
 compose 已带：healthcheck（首启宽限 900s——统一内存冷加载 40GB+ 很慢）、
@@ -161,11 +176,13 @@ journalctl -u qwen4-llamacpp -f
 |---|---|---|---|
 | **DGX Spark 128GB** | Qwen4-35B-A3B FP8, vLLM, 并发1, out 8192, ctx 1M, driver 580.159.03/CUDA 13.2.1 | **43.08 decode** | NVIDIA `nvidia/local-ai-inference-recipes`（2026-12-04；官方附「AI 辅助生成需自行验证」免责声明） |
 | DGX Spark 128GB | Qwen3.6-35B-A3B（同尺寸参考）, vLLM | 124.4 | 同上 |
+| DGX Spark 128GB | Qwen3.8-Flash-Next FP4（b12x 线）, vLLM | 37.77 decode | 同上站点 aiperf 结果（decode_tokens_per_second_mean） |
 | 2×DGX Spark TP2 | 社区 SGLang 实测 | 58.5 | sglang#36796（社区） |
 | ⚠️ **RTX Spark** 128GB | llama.cpp UD-Q4_K_XL + MTP | 62.8→84.9 | unsloth 文档（**非 DGX Spark**，仅趋势参考） |
 | DGX Spark | llama.cpp Qwen4 | **未找到公开数据** | 用 `scripts/05-bench.sh` 自测 |
 
 NVIDIA 官方口径：并发=1、SPEED-Bench 编码、8192 输出 token；与高并发聚合吞吐不可直接对比。
+**TTFT（首 token 延迟）：所有平台均未找到公开数据**——请用 `scripts/05-bench.sh` 自测。
 
 ## 9. 中国网络环境下载加速
 
@@ -178,15 +195,25 @@ bash scripts/02-download-model.sh --fp8 --modelscope               # ModelScope
 
 ## 10. 附录：两台 Spark 组集群（实验级）
 
-官方支持最多 4 台 ConnectX-7（2× QSFP @200Gb/s，Ethernet/RoCE 模式）互联。已核实做法与坑：
+官方支持最多 4 台 ConnectX-7（2× QSFP @200Gb/s，**Ethernet/RoCE 模式，非原生 InfiniBand**）互联。
+以下均按 NVIDIA dgx-spark-playbooks（spark-clustering / connect-two-sparks / nccl）核实结果改写：
 
+- **直连拓扑**：官方 playbook 明确记录 **2、3、4 台直连环（ring）均无需交换机**；交换机是
+  可选项（2 台以上时官方给出 MikroTik CRS804/CRS812 等 200GbE 交换机指引），**并非"4 台必须上交换机"**。
+  建议节点数为 2 的幂、128GB→约 200B 参数口径等说法见 docs/UNVERIFIED.md（存疑/营销口径）。
+- **线缆**：官方 playbook 指定 QSFP112 DAC 线缆并须工作在 **Ethernet 模式**；批准型号
+  Amphenol NJAAKK-N911 / Luxshare LMTQF022-SD-R。
+- **组网硬性要求**：每台 2 个 ConnectX 口各挂 2×PCIe Gen5 ×4，两台之间每对线含 4 个接口；
+  `netplan` 需为两个口配**互相隔离的子网**（playbook 提供 `40-cx7.yaml` 示例）。环型拓扑还需
+  `NCCL_IB_SUBNET_AWARE_ROUTING=1` + `NCCL_NET_PLUGIN=none`（官方 NCCL playbook）。
+- **NCCL 需源码编译**：官方 playbook pin **v2.30.7-1**，`NVCC_GENCODE="-gencode=arch=compute_121,code=sm_121"`。
+  社区流传的「NCCL 2.30u1 才修好 3-Spark ring」「DGX OS 7.4.x 引入多机性能回退、必须升 7.6.0」
+  **均未找到一手来源**（docs/UNVERIFIED.md B24/B25）。
 - **最成熟路线：[eugr/spark-vllm-docker](https://github.com/eugr/spark-vllm-docker)**（社区，GitHub 高星、持续维护，2026-12 活跃）——NVIDIA 官方 `dgx-spark-playbooks` 的 vLLM 集群 playbook 本身就委托给它。要求**各节点内存规格一致**（128G 与 64G 不能混组）。
 - NVIDIA 官方 playbook 路线：2×Spark TP=2「可用但脆弱（brittle）」，3~4 台仅有指导文档；**跨机 TP 必须 `--enforce-eager`**（vllm#46253 上游建议；单机不需要）。
-- **组网硬性要求**：每台 2 个 ConnectX 口各挂 2×PCIe Gen5 ×4，两台之间每对线含 4 个接口；`netplan` 需为两个口配**互相隔离的子网**（playbook 提供 `40-cx7.yaml` 示例）。3 台以上环型还需 `NCCL_IB_SUBNET_AWARE_ROUTING=1` + `NCCL_NET_PLUGIN=none`。
-- **NCCL 需源码编译**：release v2.30.7-1，`NVCC_GENCODE="-gencode=arch=compute_121,code=sm_121"`（官方 playbook 做法）。
-- 官方批准线缆：Amphenol NJAAKK-N911 / Luxshare LMTQF022-SD-R。
-- 其它路线成熟度：TensorRT-LLM Spark 支持为 **Beta 且单机**；llama.cpp RPC 分布式为实验性。
-- 已知坑：设备显存不能被 IB 直接注册（vllm#60844）、GB10 缺 SM100-only kernel、官方 NGC 26.05 镜像缺 ray（playbook 有 sed 补丁）。
+- 其它路线成熟度：TensorRT-LLM 有官方多机 playbook（`tensorrt-llm/release:1.3.0rc5`，235B 双机示例），
+  但**验证矩阵不含 Qwen4**；llama.cpp RPC 分布式为实验性。
+- 已知坑：设备显存不能被 IB 直接注册（vllm#60844）、GB10 缺 SM100-only kernel、官方 NGC 镜像缺 ray（playbook 有 sed 补丁）。
 - **DGX Spark 集群公开带宽/吞吐实测：未找到官方数据**（UNVERIFIED）。
 
 **成熟度结论：实验级。** 生产多机请等官方 playbook 更新，从 2×Spark + eugr 镜像起步。

@@ -135,7 +135,8 @@ case "${ENGRAM_MODE}" in
   *) die "非法 --engram 值: ${ENGRAM_MODE}" "取值 ssd | resident" ;;
 esac
 
-# MTP 投机解码(官方推荐 --spec-draft-n-max 2; 确切接线需真机确认,见 docs/UNVERIFIED.md)
+# MTP 投机解码(unsloth 文档推荐 n-max 2; NVIDIA 官方 llama.cpp playbook 示例用默认 3;
+# 两者均为公开来源, 收益差异见 README §5.2。确切接线需真机确认,见 docs/UNVERIFIED.md)
 if [[ "${MTP}" != "0" ]]; then
   CMD+=(--spec-type draft-mtp --spec-draft-n-max "${MTP}")
   DRAFT="$(find "${MODELS_DIR}/MTP" -maxdepth 1 -name '*.gguf' 2>/dev/null | sort | head -1 || true)"
