@@ -2,6 +2,64 @@
 
 > 平台默认：NVIDIA DGX Spark（GB10，linux/arm64，DGX OS，统一内存）。
 > 所有引用来源见文末与 [UNVERIFIED.md](UNVERIFIED.md)。
+> 第 0 章来自**本仓库用户 2026-12-08 真机部署实录**（128GB gx10，Ubuntu 24.04.5，
+> kernel 7.0.0-1025-nvidia，driver 580.178.04，Docker 29.6.2，RadixArk NVFP4 路线）。
+
+## 0. 路线 B（RadixArk NVFP4 + vLLM）真机实测坑
+
+### 0.1 ⚠️ 整机硬冻结：GPU_MEMORY_UTILIZATION 超过 ~0.68（红线，非 OOM）
+- **症状**：`scripts/07` 或手改 util 后启动，机器**整机无响应**（不是进程 OOM，是系统级冻结），
+  只能强制断电重启。128GB GB10 统一内存机器上复现过。
+- **原因**：统一内存平台上 vLLM 的显存 profiling + KV 预分配把 CPU/GPU 共享内存吃穿，
+  内核没有干净的 OOM-kill 路径，直接卡死。用户真机实测：**0.60 稳定，>0.68 触发冻结线**。
+- **处置**：
+  1. `RADIXARK_GPU_MEM_UTIL` 保持 **0.60**；`scripts/07` 已内置 **>0.68 拒绝启动**
+     （`RADIXARK_UTIL_HARD_CAP` 可调红线，覆盖需 `ALLOW_HIGH_UTIL=1`）。
+  2. 冻结重启后先 `sync; echo 3 > /proc/sys/vm/drop_caches`（或 `make` 里对应的 cache-drop）
+     再重新拉起；`scripts/07` 每次启动前自动做（busybox 容器方式，参考仓库同款）。
+  3. 不要靠 systemd `MemoryMax` 兜底——cgroup 限额在 UMA 上触发 OOM-kill 同样破坏推理状态。
+
+### 0.2 首启 2–3 分钟无输出（CuTe-DSL sm_121a 内核编译）
+- **症状**：容器启动后日志长时间停在编译/加载阶段，`/health` 迟迟不返回。
+- **原因**：该 vLLM 镜像（0.1.dev26393+gf247de72b）的 Qwen4 sparse attention / MoE 走
+  CuTe-DSL JIT，**首启要现场编译 sm_121a 内核**，2–3 分钟属正常（真机实录）。
+- **处置**：等；`scripts/07` 默认健康等待 1800s（`RADIXARK_WAIT_TIMEOUT` 可调）。
+  内核缓存挂在 `/root/.cache/vllm`（`RADIXARK_KERNEL_CACHE`），**持久化后重启不再重编译**；
+  真机实录：内核缓存生效时整机重启到服务健康 **~3 分钟**。缓存目录被清则回到 2–3 分钟。
+
+### 0.3 误下 113.7GB BF16 全量仓库（真机坑 #8）
+- **症状**：磁盘暴涨 ~113GB，服务却起不来/极慢。
+- **原因**：`hf download Qwen/Qwen4-35B-A3B` 是 **BF16 全量**（主干 35B + engram 20.5B +
+  MTP 2B ≈ 56.8B 参数，113.7GB）——路线 B 根本不需要它；NVFP4 检查点（~44GB）**已内置 tokenizer**。
+- **处置**：删掉 BF16 目录；改用 `scripts/02-download-model.sh --radixark`
+  （已 pin revision：NVFP4 `7d83fac3...`，DFlash2 `cb9d9b21...`，勿改）。
+
+### 0.4 重启后服务不再自启（RESTART=no 坑 → 三层持久化）
+- **症状**：机器重启后 API 不响应；或容器被手动 `--restart=no` 起过一次后不再自拉起。
+- **原因**：单靠一层（docker restart / systemd / 手工）都不保险。真机验证的组合：
+  1. **容器层** `restart=unless-stopped`（崩溃/重启自动拉起）；
+  2. **systemd 层** `qwen4-vllm-nvfp4.service`（`Restart=on-failure`，`RestartSec=60`，
+     `ExecStartPre=wait-gpu.sh` 等 GPU 就绪，`TimeoutStartSec=1800`）；
+  3. **脚本层** `scripts/07` 自带健康等待 + 同名容器幂等清理。
+- **处置**：`sudo cp systemd/qwen4-vllm-nvfp4.service /etc/systemd/system/ &&
+  sudo systemctl enable --now qwen4-vllm-nvfp4`（先按注释替换 `<DIR>` 与 `.env`）。
+  真机实录：该组合下重启恢复 ~3 分钟（内核缓存生效时）。
+
+### 0.5 driver / OS 版本组合
+- **真机已验证可用**（2026-12-08 实录）：driver **580.178.04** + Ubuntu 24.04.5
+  （kernel 7.0.0-1025-nvidia）+ CUDA-graph vLLM 全程稳定。
+- 与 README §1 的 DGX OS 7.6.0（driver 580.178.04）一致——**580.x 是跑 CUDA graph vLLM
+  的安全线**；「590.x 在 GB10 上有 CUDAGraph capture 死锁」仍是未经一手来源证实的传闻
+  （UNVERIFIED B22），不要据此降级/升级驱动，除非你踩到了对应症状。
+- **处置**：`nvidia-smi` 确认 driver ≥580；`scripts/07` 会在 driver 非 580.x 时打印警告（不拦截）。
+
+### 0.6 路线 B 镜像/检查点在国内拉取
+- vLLM 镜像 ~20GB+、NVFP4 检查点 ~44GB：GitHub 直连超时换 `https://ghfast.top/` 前缀；
+  Docker Hub 配 `registry-mirrors` 或 dockerd HTTPS 代理；HF 用 `--mirror`（hf-mirror.com）。
+- **containerd snapshotter 模式下镜像 blob 在 `/var/lib/containerd`**（与 `/var/lib/docker` 不同），
+  排查磁盘占用别找错地方。
+- **拉取中途勿打断**：大层中断后不续传，重来成本极高。
+- DGX OS（24.04 基座）系统 pip 受 PEP 668 保护：`--break-system-packages` 或用 venv。
 
 ## 1. GB10 / Blackwell 兼容性
 

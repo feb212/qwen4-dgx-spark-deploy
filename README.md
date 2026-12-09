@@ -21,6 +21,18 @@ bash scripts/03-serve-llamacpp.sh          # OpenAI 兼容 API: http://<spark-ip
 冒烟测试：`bash scripts/06-healthcheck.sh`；吞吐测试：`bash scripts/05-bench.sh`。
 （llama.cpp 未装时先 `bash scripts/01-install-llama-cpp.sh`，或用 `make up` 走容器。）
 
+### 路线 B — RadixArk NVFP4 + vLLM（社区配方，**本仓库用户真机已验证**）
+
+```bash
+bash scripts/02-download-model.sh --radixark --mirror   # NVFP4 检查点 ~44GB + DFlash2 drafter
+bash scripts/07-serve-vllm-nvfp4.sh                     # OpenAI 兼容 API: http://<spark-ip>:8000/v1
+```
+
+带 **GPU_MEMORY_UTILIZATION > 0.68 拒绝启动** 的 GB10 硬冻结保护线（真机实测，见 TROUBLESHOOTING 0.1）。
+真机实录（2026-12-08，128GB gx10）：DFlash2 k=3 栈 **142.9 tok/s**（代码生成 512 token），功能自检 9/9。
+DFlash2 模式需参考仓库 [prestonlogan/Qwen4-35B-Single-DGX-Spark](https://github.com/prestonlogan/Qwen4-35B-Single-DGX-Spark)
+的镜像补丁工具链，本套件的 `07` 脚本默认 `--spec off`（纯 NVFP4）或 `--spec mtp`（未真机验证）。
+
 ---
 
 ## 1. 目标硬件与系统
@@ -60,6 +72,12 @@ GGUF 权重占用（**不含** 20B engram；来源：unsloth 官方文档，2026
   128GB 版可常驻（`QWEN_ENGRAM_MODE=resident`），64GB 版务必 `ssd`。
 - **KV cache 另算**：原生 1M 上下文全开不现实，脚本默认 `QWEN_CTX=262144`；
   长 ctx 建议 KV 量化（llama.cpp `-ctk/-ctv f8_e4m3`，见 TROUBLESHOOTING 1.6）。
+- **RadixArk NVFP4 路线（路线 B）预算**（来源：参考仓库 v1.7.0 + 用户 2026-12-08 真机部署实录）：
+  检查点实际装载 **~56.8B 参数**（主干 35B + engram 20.5B + MTP 头 2B）；
+  NVFP4 权重目录 ~44GB（11 分片，tokenizer 内置）+ DFlash2 drafter ~0.8GB；
+  KV cache（BF16，`--kv-cache-dtype auto`）在 262,144 ctx 下可容纳 **~1.85M token**（真机实测口径）。
+  `--gpu-memory-utilization` **保持 0.60，勿超 0.68**（GB10 硬冻结红线，真机实测）。
+  ⚠️ **勿下载 `Qwen/Qwen4-35B-A3B` BF16 全量仓库（113.7GB）**——NVFP4 检查点已自带 tokenizer（真机坑 #8）。
 - **统一内存提醒**：`nvidia-smi` 在 Spark 上少报可用显存（NVIDIA known-issues），
   规划内存请看 `/proc/meminfo`。
 - FP8 官方 safetensors 仓库实际体积未核实（UNVERIFIED B15），vLLM 路线按 ~40GB 级别预留。
@@ -70,6 +88,7 @@ GGUF 权重占用（**不含** 20B engram；来源：unsloth 官方文档，2026
 |---|---|---|---|
 | **llama.cpp**（本套件默认） | GGUF 量化档最全（1~8bit 自由选）；engram SSD 卸载 + MTP 投机解码官方支持；单用户延迟最优；资源占用可控 | 吞吐型/并发场景弱；需源码构建（arm64+CUDA） | **个人 agent 盒子、单用户交互、64GB 版** |
 | **vLLM** | 官方支持 `qwen4_moe`；OpenAI 接口成熟；FP8 权重官方路线；**唯一有 DGX Spark 官方 tok/s 的方案（43.08 tok/s，见 §8）**；NVIDIA 官方 dgx-spark-playbooks 现 pin NGC 镜像 `nvcr.io/nvidia/vllm:26.10.pre1-py3`（**128GB 线推荐**——PyTorch 官方 pip 轮子不含 sm_121，NGC 是 NVIDIA 确认路线；26.05 为 playbook 早期 tag）。**分档官方镜像**：64GB 线官方 playbook 直接用上游 `vllm/vllm-openai:v0.28.0`；128GB Flash-Next/b12x 线 `eugr/spark-vllm-b12x:nightly-20261015`；64GB Nemotron 线 `eugr/spark-vllm:nightly-20261016` | 内存 profiling 在 UMA 上要手动压 `--gpu-memory-utilization`（官方脚本实测 0.6~0.8，NGC notes 建议 0.7）；NGC 拉取可能需 API key | **多用户服务、API 网关、128GB 版** |
+| **路线 B：RadixArk NVFP4 + vLLM**（`scripts/07`） | 社区配方（prestonlogan 仓库 v1.7.0）+ **本仓库用户 2026-12-08 真机部署实录验证**：NVFP4 在线量化检查点（~44GB，tokenizer 内置）、engram 磁盘卸载 `--engram-config {"disk_offload":true}`、KV 强制 BF16、Marlin W4A16 MoE、prefix caching、qwen4 tool/reasoning parser；参考口径代码生成 **103.3 tok/s**（标准 vLLM 档）、fast 档 203.9、DFlash2 k=3 真机 **142.9**（见 §8）；digest-pin 镜像可复现 | 需 digest-pin 社区镜像（拉取大）；util>0.68 硬冻结红线；DFlash2 模式需参考仓库的镜像补丁工具链；`--spec mtp` 未真机验证 | **128GB 版追求 vLLM 吞吐、单用户高交互**（首选路线之一） |
 | **SGLang** | 官方 cookbook 有 Qwen4 专页；Radix 前缀缓存（但混合 mamba 模型前缀缓存不生效，NVIDIA playbook 提示）；2×Spark TP2 有社区实测（58.5 tok/s，sglang#36796） | GB10 上 SM100-only kernel 不可用要选对 backend；FP4 KV 反而劣化 | 需要前缀复用/agent 工作流的高阶用户 |
 | **Ollama** | 一条命令最省心；CUDA 加速属实（CC 12.1 在官方支持表） | 不支持 NVFP4；社区报告版本升级易不稳甚至整机冻结；常驻服务不可控 | 快速尝鲜、演示 |
 | **Unsloth NVFP4 / TensorRT-LLM** | FP4 吃满 GB10 的 1 PFLOP FP4；TRT-LLM 有官方 Spark playbook（镜像 `nvcr.io/nvidia/tensorrt-llm/release:1.3.0rc13` 单机 / `1.3.0rc5` 多机）与 NVFP4 量化路线 | Qwen4 的 NVFP4 GGUF 成熟度存疑（llama.cpp NVFP4 刚合并、有 open bug）；**TRT-LLM 官方验证矩阵止于 Qwen3/Qwen3.6 系列（不含 Qwen4）**，Qwen4 需自担风险且无公开 tok/s；编译链重 | 追求极限吞吐且能折腾 |
@@ -83,6 +102,7 @@ GGUF 权重占用（**不含** 20B engram；来源：unsloth 官方文档，2026
 - **128GB 要超长上下文**：Q8 + engram 落 SSD + KV `f8_e4m3`，把省下的钱全给 KV。
 - **64GB 版**：`UD-Q6_K`（29–31GB）+ `QWEN_ENGRAM_MODE=ssd` + `QWEN_CTX` 先 65536 起步。
 - **vLLM 路线**：官方 FP8 仓库（`scripts/02-download-model.sh --fp8`）。
+- **128GB 版 vLLM 追求吞吐（推荐）**：RadixArk NVFP4（`--radixark` + `scripts/07`），真机已验证。
 - **不建议**：1~2bit 档在 Qwen4 上易复读（官方建议 `min_p=0.01` + `presence_penalty=1.5`，
   脚本已对 1~2bit 自动叠加），除非内存极端受限。
 
@@ -104,6 +124,12 @@ Qwen4 在 layer 2 挂了 10M 级 bigram/trigram 的 n-gram embedding 表（engra
 -e CUTE_DSL_ARCH=sm_121a`（来源：dgx-spark-playbooks `playbook-vllm` 同步脚本，
 已核实存在）。该机制面向 Qwen3.8-Flash-Next 的 PLE 层，**能否用于 Qwen4 的 engram 未验证**，
 见 docs/UNVERIFIED.md B31。
+
+**vLLM 侧已验证做法（路线 B）**：RadixArk NVFP4 配方自带 engram 磁盘卸载开关——
+`--engram-config '{"disk_offload":true}'`（20B engram 放 NVMe，统一内存只留主干 + KV）。
+本仓库用户 2026-12-08 真机部署实录确认该参数在 sm_121a + vLLM 0.1.dev26393 上**实际可用**；
+`scripts/07` 默认开启（`RADIXARK_ENGRAM_DISK_OFFLOAD=true`）。与上面 b12x 环境变量是**不同机制**，
+勿混用。
 
 ### 5.2 MTP（2B 多 token 预测投机解码）
 模型自带 2B MTP 头，llama.cpp 用 `--spec-type draft-mtp --spec-draft-n-max N` 开启。
@@ -149,6 +175,8 @@ MTP 与 KV 同在统一内存中占内存（llama.cpp#28115），OOM 时先降 n
 | `04-serve-vllm.sh` | vLLM FP8（默认 NGC 镜像，或 --local） | `--gpu-mem-util 0.7 --extra "--enforce-eager"` |
 | `05-bench.sh` | 冒烟 + tok/s + TTFT → CSV | `--label mtp-off --runs 3` |
 | `06-healthcheck.sh` | /v1/models + 最小 chat | `--retries 60` |
+| `07-serve-vllm-nvfp4.sh` | **RadixArk NVFP4 路线（路线 B，真机已验证）**：util>0.68 拒启、page-cache 清理、健康等待 | `--spec off\|mtp --foreground --dry-run` |
+| `wait-gpu.sh` | 等 GPU 可见（systemd ExecStartPre） | 一般由 service 单元调用 |
 
 可变项全部走 `.env`（见 `.env.example`）：量化档、ctx、engram 模式、MTP、端口、镜像站开关等。
 `make help` 列出所有入口（build/up/down/logs/bench/pull-quant…）。
@@ -157,6 +185,7 @@ MTP 与 KV 同在统一内存中占内存（llama.cpp#28115），OOM 时先降 n
 ```bash
 docker compose up -d llama-server          # 自建 arm64 CUDA 镜像(基础镜像 arm64 已核实)
 docker compose --profile vllm  up -d       # vLLM(默认 NGC nvcr.io/nvidia/vllm:26.10.pre1-py3, 官方 playbook 现 pin)
+docker compose --profile nvfp4 up -d vllm-nvfp4   # 路线 B(需先 make pull-nvfp4; 推荐 scripts/07 启动,带硬冻结保护线)
 docker compose --profile webui up -d       # + Open WebUI :3000
 ```
 compose 已带：healthcheck（首启宽限 900s——统一内存冷加载 40GB+ 很慢）、
@@ -167,6 +196,8 @@ compose 已带：healthcheck（首启宽限 900s——统一内存冷加载 40GB
 sudo cp systemd/qwen4-llamacpp.service /etc/systemd/system/   # 先按注释替换 <DIR>
 sudo systemctl enable --now qwen4-llamacpp
 journalctl -u qwen4-llamacpp -f
+# 路线 B 常驻(真机验证过的三层持久化: 容器 restart=unless-stopped + systemd + 健康等待):
+sudo cp systemd/qwen4-vllm-nvfp4.service /etc/systemd/system/ && sudo systemctl enable --now qwen4-vllm-nvfp4
 ```
 含 `MemoryHigh/MemoryMax`（统一内存防整机 OOM 冻结）、`LimitMEMLOCK`、restart 策略、journal 日志。
 
@@ -174,6 +205,11 @@ journalctl -u qwen4-llamacpp -f
 
 | 平台 | 模型/配置 | tok/s | 来源 |
 |---|---|---|---|
+| **DGX Spark 128GB（真机）** | Qwen4-35B-A3B RadixArk NVFP4 + **DFlash2 k=3** 投机解码, vLLM, 代码生成(512 token 输出) | **142.9 decode** | **本仓库用户 2026-12-08 部署实录**（gx10-3428, driver 580.178.04, 功能自检 9/9；复现工具链在参考仓库） |
+| **DGX Spark 128GB** | Qwen4-35B-A3B RadixArk NVFP4, 标准 vLLM 档（agent/代码/散文 三任务） | 103.3 / 109.1 / 91.6 | 参考仓库 [prestonlogan/Qwen4-35B-Single-DGX-Spark](https://github.com/prestonlogan/Qwen4-35B-Single-DGX-Spark) v1.7.0 基准（社区真机） |
+| DGX Spark 128GB | 同上, fast 档（DFlash2 生效, 三任务） | 149.2 / 203.9 / 129.0 | 同上 |
+| DGX Spark 128GB | 同上, 8 并发标准档聚合吞吐 | 288.4（聚合） | 同上 |
+| DGX Spark 128GB | 同上, v1.0.0 最小配置（无 engram 卸载/无 Marlin 等） | 32.8 / 33.3 / 33.5 | 同上（说明配方参数对性能影响巨大） |
 | **DGX Spark 128GB** | Qwen4-35B-A3B FP8, vLLM, 并发1, out 8192, ctx 1M, driver 580.159.03/CUDA 13.2.1 | **43.08 decode** | NVIDIA `nvidia/local-ai-inference-recipes`（2026-12-04；官方附「AI 辅助生成需自行验证」免责声明） |
 | DGX Spark 128GB | Qwen3.6-35B-A3B（同尺寸参考）, vLLM | 124.4 | 同上 |
 | DGX Spark 128GB | Qwen3.8-Flash-Next FP4（b12x 线）, vLLM | 37.77 decode | 同上站点 aiperf 结果（decode_tokens_per_second_mean） |
@@ -189,9 +225,17 @@ NVIDIA 官方口径：并发=1、SPEED-Bench 编码、8192 输出 token；与高
 ```bash
 bash scripts/02-download-model.sh --quant UD-Q8_K_XL --mirror      # hf-mirror.com
 bash scripts/02-download-model.sh --fp8 --modelscope               # ModelScope
+bash scripts/02-download-model.sh --radixark --mirror              # RadixArk NVFP4(路线 B)
 ```
 - 下载慢/xet 404：`export HF_HUB_DISABLE_XET=1`（hf-mirror 官方与 NVIDIA playbook 均提及）。
 - gated 仓库：hf-mirror 不能登录，先在 huggingface.co 拿 token 再 `hf download --token`。
+- GitHub 直连超时：clone 换代理前缀 `https://ghfast.top/https://github.com/...`（参考仓库真机做法）。
+- Docker Hub 拉不动（路线 B 镜像 ~20GB+）：`/etc/docker/daemon.json` 加 `registry-mirrors`
+  （如 `https://docker.m.daocloud.io`）或给 dockerd 配 HTTPS 代理后 `systemctl restart docker`；
+  **containerd snapshotter 模式下镜像 blob 在 `/var/lib/containerd`，与 docker 目录不同**。
+- **拉取中途勿打断**：vLLM 镜像层大，中断后重拉不续传；`docker pull` 失败先查代理再重试。
+- pip 慢：`-i https://pypi.tuna.tsinghua.edu.cn/simple`；DGX OS 24.04 受 PEP 668 保护，
+  系统 pip 需 `--break-system-packages`（或 venv）。
 
 ## 10. 附录：两台 Spark 组集群（实验级）
 
@@ -222,13 +266,14 @@ bash scripts/02-download-model.sh --fp8 --modelscope               # ModelScope
 
 ```
 ├── README.md / .env.example / Makefile / Dockerfile / docker-compose.yml
-├── scripts/01..06.sh
-├── systemd/qwen4-llamacpp.service
+├── scripts/01..07.sh + wait-gpu.sh
+├── systemd/qwen4-llamacpp.service · qwen4-vllm-nvfp4.service
 └── docs/TROUBLESHOOTING.md · docs/UNVERIFIED.md
 ```
 
 ## 12. 参考链接
 - 模型：[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) · [unsloth GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
+- 路线 B：[RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) · [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) · [prestonlogan/Qwen4-35B-Single-DGX-Spark](https://github.com/prestonlogan/Qwen4-35B-Single-DGX-Spark)（社区配方+真机基准；DFlash2 补丁工具链在其 `tools/`）
 - 官方 recipe：[SGLang cookbook](https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen4-35B-A3B) · [vLLM recipes](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B) · [TokenSpeed](https://lightseek.org/tokenspeed/recipes/models#qwen4-35b-a3b)
 - llama.cpp 支持：[PR ggml-org/llama.cpp#33626](https://github.com/ggml-org/llama.cpp/pull/33626)（需最新 master）
 - CUDA/GB10：[CUDA GPUs 计算能力表](https://developer.nvidia.com/cuda/gpus) · [CUDA 12.9.0 Release Notes（sm_121 起始版本）](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/)

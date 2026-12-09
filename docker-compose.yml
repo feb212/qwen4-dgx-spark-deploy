@@ -1,8 +1,9 @@
 # =============================================================================
-# docker-compose: llama.cpp server(:8080) + 可选 vLLM profile + 可选 Open WebUI
+# docker-compose: llama.cpp server(:8080) + 可选 vLLM profile + 可选 RadixArk NVFP4 profile + Open WebUI
 # 用法(在 Spark 上, 先 cp .env.example .env):
 #   docker compose up -d llama-server
 #   docker compose --profile vllm  up -d vllm
+#   docker compose --profile nvfp4 up -d vllm-nvfp4   # 推荐: 社区 NVFP4 配方, 真机已验证
 #   docker compose --profile webui up -d
 # 注意: 本机是 Windows 开发仓库,容器只应在 DGX Spark(linux/arm64)上跑。
 # =============================================================================
@@ -99,6 +100,70 @@ services:
       timeout: 10s
       retries: 40
       start_period: 1200s
+
+  vllm-nvfp4:
+    <<: *gpu
+    profiles: ["nvfp4"]
+    # 社区配方(prestonlogan/Qwen4-35B-Single-DGX-Spark v1.7.0)+ 用户真机 2026-12-08 验证。
+    # 镜像按 digest pin; 先跑 scripts/02-download-model.sh --radixark 下载检查点。
+    # ⚠️ GPU_MEMORY_UTILIZATION 勿超 0.68(GB10 硬冻结红线,真机实测); 推荐 scripts/07 启动(带保护线)。
+    image: ${RADIXARK_IMAGE:-vllm/vllm-openai:qwen4-arm64-cu132@sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67}
+    platform: linux/arm64
+    container_name: ${RADIXARK_CONTAINER_NAME:-qwen4-vllm-nvfp4}
+    restart: unless-stopped
+    ipc: host
+    ports:
+      - "${RADIXARK_PORT:-8000}:8000"
+    environment:
+      HF_HOME: /models/.cache/hf
+      HF_HUB_DISABLE_XET: "1"
+    volumes:
+      - ${QWEN_MODELS_DIR:-${HOME}/models/qwen4}:/models:ro
+      - ${RADIXARK_KERNEL_CACHE:-${HOME}/.cache/qwen4-vllm-kernel}:/root/.cache/vllm
+    command:
+      - vllm
+      - serve
+      - /models/radixark-nvfp4
+      - --served-model-name
+      - ${RADIXARK_SERVED_MODEL_NAME:-Qwen4-35B-A3B}
+      - --trust-remote-code
+      - --dtype
+      - bfloat16
+      # KV 必须 BF16(auto): NVFP4 KV 需 CAKE QSA kernel, 镜像未给 sm_121a 构建
+      - --kv-cache-dtype
+      - ${RADIXARK_KV_CACHE_DTYPE:-auto}
+      - --attention-config.indexer_kv_dtype
+      - ${RADIXARK_INDEXER_KV_DTYPE:-bf16}
+      - --gpu-memory-utilization
+      - ${RADIXARK_GPU_MEM_UTIL:-0.60}
+      - --max-model-len
+      - ${RADIXARK_MAX_MODEL_LEN:-262144}
+      # engram(20B n-gram embedding) 磁盘卸载(真机已验证)
+      - --engram-config
+      - '{"disk_offload":true}'
+      # MoE 专家走 Marlin W4A16; 关 FlashInfer autotune 加快启动
+      - --moe-backend
+      - ${RADIXARK_MOE_BACKEND:-marlin}
+      - --disable-flashinfer-autotune
+      - --enable-prefix-caching
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - qwen4
+      - --reasoning-parser
+      - qwen4
+      # 在线量化目标层(参考仓库默认值)
+      - --quantization-config
+      - '{"targets":{"re:.*\\.linear_attn\\.(in_proj_qkvz|out_proj)$":"nvfp4_weight_only","re:.*\\.mlp\\.shared_expert\\.(gate_up_proj|down_proj)$":"nvfp4_weight_only","re:.*\\.self_attn\\.(qkv_proj|o_proj)$":"fp8_per_channel"}}'
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 60
+      # 首启含 CuTe-DSL sm_121a 内核编译(2-3 分钟属正常); 给足 30 分钟宽限
+      start_period: 1800s
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "5" }
 
   open-webui:
     profiles: ["webui"]

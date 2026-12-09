@@ -7,6 +7,7 @@
 #   scripts/02-download-model.sh --quant UD-Q8_K_XL        # GGUF 单目录
 #   scripts/02-download-model.sh --quant UD-Q8_K_XL --vision --engram-on-ssd
 #   scripts/02-download-model.sh --fp8                      # vLLM 用 FP8 safetensors
+#   scripts/02-download-model.sh --radixark                 # vLLM 用 RadixArk NVFP4(社区配方,真机已验证)
 #   scripts/02-download-model.sh --quant UD-Q4_K_XL --mirror # 走 hf-mirror.com
 #   scripts/02-download-model.sh --quant UD-Q4_K_XL --modelscope
 # =============================================================================
@@ -23,9 +24,15 @@ MODELS_DIR="${QWEN_MODELS_DIR:-${HOME}/models/qwen4}"
 ENGRAM_DIR="${QWEN_ENGRAM_DIR:-${MODELS_DIR}/engram}"
 GGUF_REPO="${QWEN_GGUF_REPO:-unsloth/Qwen4-35B-A3B-GGUF}"
 FP8_REPO="${QWEN_FP8_REPO:-Qwen/Qwen4-35B-A3B-FP8}"
+# RadixArk NVFP4 路线(社区配方; revision 与参考仓库 prestonlogan/Qwen4-35B-Single-DGX-Spark pin 一致)
+RADIXARK_REPO="${RADIXARK_MODEL_ID:-RadixArk/Qwen4-35B-A3B-NVFP4}"
+RADIXARK_REV="${RADIXARK_MODEL_REVISION:-7d83fac3c8f038eebf69d6373e332853fb5001a7}"
+RADIXARK_DFLASH_REPO="${RADIXARK_DFLASH_ID:-RadixArk/Qwen4-35B-A3B-Dflash2}"
+RADIXARK_DFLASH_REV="${RADIXARK_DFLASH_REVISION:-cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7}"
 QUANT="${QWEN_QUANT:-UD-Q8_K_XL}"
 DO_QUANT=0
 DO_FP8=0
+DO_RADIXARK=0
 DO_VISION="${QWEN_VISION:-0}"
 DO_ENGRAM=0
 MIRROR="${USE_MIRROR:-0}"
@@ -41,6 +48,10 @@ usage() {
 选项:
   --quant NAME      下载 GGUF 指定量化目录 (${GGUF_REPO} 下,如 UD-Q8_K_XL/Q8_0/BF16)
   --fp8             下载官方 FP8 safetensors (${QWEN_FP8_REPO}, vLLM 路线)
+  --radixark        下载 RadixArk NVFP4 检查点(~44GB)+ DFlash2 drafter(~0.8GB)
+                    (社区配方, scripts/07 真机已验证路线; revision 已 pin)
+                    ⚠️ 勿再下载 Qwen/Qwen4-35B-A3B BF16 全量仓库(113.7GB)——
+                    NVFP4 检查点已内置 tokenizer(真机部署实录坑 #8)
   --vision          附带下载 mmproj 视觉投影器(mmproj-BF16.gguf, 约 0.9GB, 图生文用)
   --engram-on-ssd   额外下载 engram/ 与 MTP/ 目录到 $QWEN_ENGRAM_DIR
                     (engram 走 mmap 时需要; 128GB 版可常驻也可卸载, 建议统一落 NVMe)
@@ -63,6 +74,7 @@ while [[ $# -gt 0 ]]; do
     --quant)         DO_QUANT=1; QUANT="$2"; shift 2 ;;
     --quant=*)       DO_QUANT=1; QUANT="${1#*=}"; shift ;;
     --fp8)           DO_FP8=1; shift ;;
+    --radixark)      DO_RADIXARK=1; shift ;;
     --vision)        DO_VISION=1; shift ;;
     --engram-on-ssd) DO_ENGRAM=1; shift ;;
     --mirror)        MIRROR=1; shift ;;
@@ -73,8 +85,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ ${DO_QUANT} -eq 0 && ${DO_FP8} -eq 0 ]]; then
-  die "未指定下载内容" "至少加 --quant UD-Q8_K_XL 或 --fp8；见 $0 --help"
+if [[ ${DO_QUANT} -eq 0 && ${DO_FP8} -eq 0 && ${DO_RADIXARK} -eq 0 ]]; then
+  die "未指定下载内容" "至少加 --quant UD-Q8_K_XL / --fp8 / --radixark；见 $0 --help"
 fi
 
 if [[ ${MIRROR} -eq 1 ]]; then
@@ -86,6 +98,9 @@ fi
 mkdir -p "${MODELS_DIR}"
 
 # ---------- ModelScope 路线(可选) ----------
+if [[ ${MODELSCOPE} -eq 1 && ${DO_RADIXARK} -eq 1 ]]; then
+  die "ModelScope 路线不支持 --radixark" "RadixArk 检查点必须按 revision pin 下载以保证可复现;请去掉 --modelscope,走默认 HF/hf-mirror 路线"
+fi
 if [[ ${MODELSCOPE} -eq 1 ]]; then
   command -v modelscope >/dev/null 2>&1 \
     || die "未安装 modelscope CLI" "pip install -U modelscope"
@@ -166,6 +181,25 @@ if [[ ${DO_FP8} -eq 1 ]]; then
   verify_sha "${FDIR}"
   log "FP8 就绪: ${FDIR}"
   du -sh "${FDIR}" >&2 || true
+fi
+
+if [[ ${DO_RADIXARK} -eq 1 ]]; then
+  RDIR="${MODELS_DIR}/radixark-nvfp4"
+  mkdir -p "${RDIR}"
+  # revision pin: 与参考仓库 prestonlogan/Qwen4-35B-Single-DGX-Spark 一致,保证可复现
+  log "下载 ${RADIXARK_REPO} @ ${RADIXARK_REV} (~44GB, 11 分片; tokenizer 已内置)"
+  "${HF_CMD[@]}" "${RADIXARK_REPO}" --revision "${RADIXARK_REV}" --local-dir "${RDIR}"
+  # DFlash2 drafter 仅 --spec dflash/参考仓库配方需要; 本套件 07 脚本默认 off/mtp
+  if [[ "${RADIXARK_WITH_DFLASH:-1}" = "1" ]]; then
+    DDIR="${MODELS_DIR}/radixark-dflash2"
+    mkdir -p "${DDIR}"
+    log "下载 ${RADIXARK_DFLASH_REPO} @ ${RADIXARK_DFLASH_REV} (~0.8GB)"
+    "${HF_CMD[@]}" "${RADIXARK_DFLASH_REPO}" --revision "${RADIXARK_DFLASH_REV}" --local-dir "${DDIR}"
+  fi
+  [[ -f "${RDIR}/config.json" ]] || die "NVFP4 检查点缺少 config.json: ${RDIR}" "检查 HF_ENDPOINT/网络后重跑(hf 自带断点续传)"
+  verify_sha "${RDIR}"
+  log "RadixArk NVFP4 就绪: ${RDIR}"
+  du -sh "${RDIR}" >&2 || true
 fi
 
 log "全部完成。NVMe 占用:"

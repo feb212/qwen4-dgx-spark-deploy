@@ -1,0 +1,45 @@
+# =============================================================================
+# qwen4-vllm-nvfp4.service — DGX Spark 开机自启 RadixArk NVFP4 路线(scripts/07)
+#
+# 与 qwen4-llamacpp.service 相同思路,但按用户 2026-12-08 真机部署实录的
+# 验证组合设计(Type=oneshot 启动器 + restart=unless-stopped 容器 + systemd 拉起):
+#   第 1 层: docker restart=unless-stopped —— 守护进程崩溃/机器重启自动拉起
+#   第 2 层: 本单元 Restart=on-failure —— 启动器异常退出后重试
+#   第 3 层: scripts/07 内部 wait-gpu + 健康等待 —— GPU 驱动晚就绪时不空跑
+#
+# 安装(<DIR> 换成本仓库绝对路径):
+#   sudo cp .env.example /etc/qwen4/qwen4.env && sudo chmod 640 /etc/qwen4/qwen4.env
+#   sudo cp systemd/qwen4-vllm-nvfp4.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now qwen4-vllm-nvfp4
+#   journalctl -u qwen4-vllm-nvfp4 -f
+#
+# ⚠️ .env 中 RADIXARK_GPU_MEM_UTIL 保持 <= 0.68(GB10 硬冻结红线,真机实测)。
+# =============================================================================
+[Unit]
+Description=Qwen4-35B-A3B NVFP4 vLLM (RadixArk recipe, OpenAI API on DGX Spark)
+Documentation=https://github.com/prestonlogan/Qwen4-35B-Single-DGX-Spark
+# 必须等 Docker 与 GPU 驱动持久化守护就绪,否则容器看不到 GPU
+After=docker.service network-online.target nvidia-persistenced.service
+Wants=docker.service network-online.target nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+WorkingDirectory=<DIR>
+EnvironmentFile=-/etc/qwen4/qwen4.env
+# wait-gpu.sh 轮询 nvidia-smi 直到 GPU 可见(驱动晚就绪保护),再由 07 脚本拉起容器
+ExecStartPre=/bin/bash <DIR>/scripts/wait-gpu.sh
+ExecStart=/bin/bash <DIR>/scripts/07-serve-vllm-nvfp4.sh
+ExecStop=-/usr/bin/docker rm -f ${RADIXARK_CONTAINER_NAME:-qwen4-vllm-nvfp4}
+TimeoutStartSec=1800
+Restart=on-failure
+RestartSec=60
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=qwen4-vllm-nvfp4
+# 注意: 07 脚本内部已做 util>0.68 硬冻结保护线; 此处不设 MemoryMax ——
+# 统一内存平台上 cgroup 限额触发 OOM-kill 反而可能破坏推理状态,靠红线参数约束。
+
+[Install]
+WantedBy=multi-user.target
